@@ -24,6 +24,9 @@ export async function scan(options: ScanOptions): Promise<ScanReport> {
     try {
       const roots = await discoverSkillRoots(resolved.localPath, exclude);
       if (roots.length === 0) {
+        if (options.installed) {
+          continue;
+        }
         const suffix = exclude.length > 0 ? " after applying exclusions" : "";
         throw new Error(`No SKILL.md files found under ${target}${suffix}`);
       }
@@ -44,6 +47,10 @@ export async function scan(options: ScanOptions): Promise<ScanReport> {
     } finally {
       await resolved.cleanup?.();
     }
+  }
+
+  if (options.installed && reports.length === 0) {
+    throw new Error("No SKILL.md files were found in common installed skill directories.");
   }
 
   return {
@@ -88,6 +95,11 @@ export async function scanSkillRoot(
     exclude: options.exclude
   });
   const skillFile = textFiles.find((file) => file.path.toLowerCase() === "skill.md");
+  if (!skillFile) {
+    throw new Error(
+      `SKILL.md could not be analyzed under ${rootPath}. Ensure the entrypoint exists, is readable text within the 1 MiB limit, and is not excluded. No score or token estimate can be produced.`
+    );
+  }
   const context: SkillContext = {
     rootPath,
     skillName: deriveSkillName(rootPath, skillFile?.content),
@@ -119,6 +131,9 @@ export async function scanSkillRoot(
 }
 
 async function resolveScanTargets(options: ScanOptions): Promise<string[]> {
+  if (options.installed && options.target !== undefined) {
+    throw new Error("Cannot combine --installed with a target. Choose installed discovery or an explicit path/URL.");
+  }
   if (options.installed) {
     const installedDirs = commonInstalledSkillDirs();
     const existingDirs: string[] = [];

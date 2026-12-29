@@ -1,3 +1,4 @@
+import validVersion from "semver/functions/valid.js";
 import type { CategoryId, Finding, Rule, Severity, SkillContext, TextFile } from "./types.js";
 import { estimateTokens, firstMatchLine } from "./utils.js";
 
@@ -437,7 +438,7 @@ function mcpConfigRule(): Rule {
             });
           }
 
-          if (command && /^(npx|uvx|pipx)$/i.test(command) && !hasPinnedToolPackage(args)) {
+          if (command && /^(npx(?:\.cmd)?|uvx|pipx)$/i.test(command) && !hasPinnedToolPackage(command, args)) {
             findings.push({
               id: "mcp.unpinned-tool-package",
               category: "footprint",
@@ -544,6 +545,19 @@ function reliabilityRule(): Rule {
     id: "reliability.evidence",
     run(context) {
       const findings: Finding[] = [];
+
+      for (const file of context.files.filter((candidate) => candidate.readError)) {
+        findings.push({
+          id: "reliability.unreadable-file",
+          category: "reliability",
+          severity: "medium",
+          title: "File could not be read",
+          description: `The file could not be read (${file.readError}) and was excluded from text analysis.`,
+          recommendation: "Inspect the file manually and check filesystem permissions or security software before installing the skill.",
+          scoreImpact: 4,
+          file: file.path
+        });
+      }
 
       if (!context.metrics.hasExamples) {
         findings.push({
@@ -824,7 +838,7 @@ function isMcpConfigFile(file: TextFile): boolean {
 
 function parseJsonObject(file: TextFile): Record<string, unknown> | undefined {
   try {
-    const parsed: unknown = JSON.parse(file.content);
+    const parsed: unknown = JSON.parse(file.content.replace(/^\uFEFF/, ""));
     return isRecord(parsed) ? parsed : undefined;
   } catch {
     return undefined;
@@ -843,7 +857,59 @@ function getMcpServers(parsed: Record<string, unknown>): Array<[string, unknown]
   return [];
 }
 
-function hasPinnedToolPackage(args: string[]): boolean {
+function isExactNpmPackage(spec: string): boolean {
+  const match = /^(?:@[\w.-]+\/)?[\w.-]+@([^\s@]+)$/.exec(spec);
+  return !!match && validVersion(match[1]) !== null;
+}
+
+const NPX_VALUE_OPTIONS = new Set(["--registry", "--cache", "--prefix", "--userconfig", "--loglevel", "--node-options"]);
+const NPX_FLAGS = new Set([
+  "-y", "-q", "--yes", "--no", "--no-install", "--quiet", "--silent", "--offline",
+  "--prefer-offline", "--prefer-online", "--ignore-scripts"
+]);
+
+function hasPinnedNpxPackages(args: string[]): boolean {
+  const packages: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "-p" || arg === "--package") {
+      packages.push(args[++i] ?? "");
+    } else if (/^(?:-p|--package)=/.test(arg)) {
+      packages.push(arg.slice(arg.indexOf("=") + 1));
+    } else if (arg === "--" || !arg.startsWith("-")) {
+      // After the first positional argument, options belong to the launched tool.
+      if (!packages.length) packages.push(arg === "--" ? args[i + 1] ?? "" : arg);
+      break;
+    } else if (NPX_VALUE_OPTIONS.has(arg)) {
+      i++;
+    } else if (/^(?:-c|--call)(?:=|$)/.test(arg)) {
+      break;
+    } else if (!NPX_FLAGS.has(arg) && !arg.includes("=")) {
+      // Do not mistake an unknown option's value for a package.
+      return false;
+    }
+  }
+  return packages.length > 0 && packages.every(isExactNpmPackage);
+}
+
+function hasPinnedToolPackage(command: string, args: string[]): boolean {
+  if (/^npx(?:\.cmd)?$/i.test(command)) return hasPinnedNpxPackages(args);
+
+  const sourceOption = command.toLowerCase() === "uvx" ? "--from"
+    : command.toLowerCase() === "pipx" ? "--spec" : undefined;
+  if (sourceOption) {
+    // Only inspect leading source options; a flag after the executable belongs to the tool.
+    const sourceIndex = command.toLowerCase() === "uvx" ? 0 : args[0] === "run" ? 1 : -1;
+    const option = args[sourceIndex] ?? "";
+    if (option === sourceOption || option.startsWith(`${sourceOption}=`)) {
+      const source = args[sourceIndex] === sourceOption
+        ? args[sourceIndex + 1] ?? ""
+        : args[sourceIndex].slice(sourceOption.length + 1);
+      // The explicit source selects the package, not a version-like argument passed to the tool.
+      return /^[a-z0-9][a-z0-9._-]*(?:\[[a-z0-9._-]+(?:,[a-z0-9._-]+)*\])?==[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc|\.post|\.dev)[0-9]+)*(?:\+[a-z0-9]+(?:[._-][a-z0-9]+)*)?$/i.test(source);
+    }
+  }
+
   return args.some((arg) => {
     if (arg.startsWith("-")) {
       return false;

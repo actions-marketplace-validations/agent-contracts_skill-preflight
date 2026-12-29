@@ -1,10 +1,12 @@
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { constants as fsConstants, createReadStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
+import { createGunzip } from "node:zlib";
+import { mkdir, mkdtemp, open, readdir, realpath, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import * as tar from "tar";
+import { unpackTar } from "modern-tar/fs";
 import { ProxyAgent } from "undici";
 import type { ResolvedTarget, ScannedFile, TextFile } from "./types.js";
 import { isPathExcluded } from "./policy.js";
@@ -32,12 +34,22 @@ const GITHUB_DOWNLOAD_CONCURRENCY = 8;
 const GITHUB_SPARSE_MAX_FILES = 3000;
 const GITHUB_SPARSE_MAX_BYTES = 20 * 1024 * 1024;
 const GITHUB_SPARSE_MAX_SINGLE_FILE_BYTES = 1024 * 1024;
+const GITHUB_API_MAX_BYTES = 20 * 1024 * 1024;
+const GITHUB_ARCHIVE_MAX_BYTES = 64 * 1024 * 1024;
 let proxyDispatcherPromise: Promise<ProxyAgent | undefined> | undefined;
+
+class GitHubResourceLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GitHubResourceLimitError";
+  }
+}
 
 export async function resolveTarget(target: string, keepTemp = false): Promise<ResolvedTarget> {
   const githubRepo = parseGitHubUrl(target);
   if (githubRepo) {
-    const tempRoot = path.join(os.tmpdir(), `skill-preflight-${randomUUID()}`);
+    const tempParent = await mkdtemp(path.join(os.tmpdir(), "skill-preflight-"));
+    const tempRoot = path.join(tempParent, "repository");
     await mkdir(tempRoot, { recursive: true });
 
     const failures: string[] = [];
@@ -48,6 +60,18 @@ export async function resolveTarget(target: string, keepTemp = false): Promise<R
       failures.push(`GitHub API sparse download failed: ${formatToolError(sparseError)}`);
 
       await removeTempPath(tempRoot);
+
+      if (sparseError instanceof GitHubResourceLimitError) {
+        await removeTempPath(tempParent).catch(() => undefined);
+        throw new Error(
+          [
+            `Could not safely load GitHub repository: ${target}`,
+            ...failures,
+            "Scan a narrower GitHub skill directory URL or a trusted local checkout."
+          ].join("\n")
+        );
+      }
+
       await mkdir(tempRoot, { recursive: true });
 
       try {
@@ -57,20 +81,26 @@ export async function resolveTarget(target: string, keepTemp = false): Promise<R
 
         await removeTempPath(tempRoot);
 
-        try {
-          const cloneArgs = ["clone", "--depth", "1"];
-          if (githubRepo.ref) {
-            cloneArgs.push("--branch", githubRepo.ref, "--single-branch");
-          }
-          cloneArgs.push(`https://github.com/${githubRepo.owner}/${githubRepo.repo}.git`, tempRoot);
+        if (tarballError instanceof GitHubResourceLimitError) {
+          await removeTempPath(tempParent).catch(() => undefined);
+          throw new Error(
+            [
+              `Could not safely load GitHub repository: ${target}`,
+              ...failures,
+              "Scan a narrower GitHub skill directory URL or a trusted local checkout."
+            ].join("\n")
+          );
+        }
 
-          await execFileAsync("git", cloneArgs, {
-            timeout: 120000,
-            windowsHide: true
-          });
+        try {
+          await cloneGitRepository(
+            `https://github.com/${githubRepo.owner}/${githubRepo.repo}.git`,
+            githubRepo.ref,
+            tempRoot
+          );
         } catch (gitError) {
           failures.push(`git clone fallback failed: ${formatToolError(gitError)}`);
-          await removeTempPath(tempRoot).catch(() => undefined);
+          await removeTempPath(tempParent).catch(() => undefined);
           throw new Error(
             [
               `Could not load GitHub repository: ${target}`,
@@ -84,7 +114,7 @@ export async function resolveTarget(target: string, keepTemp = false): Promise<R
 
     const localPath = githubRepo.subpath ? resolveInside(tempRoot, githubRepo.subpath) : tempRoot;
     if (!(await pathExists(localPath))) {
-      await removeTempPath(tempRoot).catch(() => undefined);
+      await removeTempPath(tempParent).catch(() => undefined);
       const refLabel = githubRepo.ref ? ` at ref ${githubRepo.ref}` : "";
       throw new Error(`GitHub path not found${refLabel}: ${githubRepo.subpath}`);
     }
@@ -95,20 +125,53 @@ export async function resolveTarget(target: string, keepTemp = false): Promise<R
       cleanup: keepTemp
         ? undefined
         : async () => {
-            await removeTempPath(tempRoot).catch(() => undefined);
+            await removeTempPath(tempParent).catch(() => undefined);
           }
     };
   }
 
-  const localPath = path.resolve(target);
+  let localPath = path.resolve(target);
   if (!(await pathExists(localPath))) {
     throw new Error(`Target does not exist: ${target}`);
+  }
+
+  if ((await stat(localPath)).isFile()) {
+    if (path.basename(localPath).toLowerCase() !== "skill.md") {
+      throw new Error("Local file targets must be SKILL.md. Pass a skill directory to scan other files.");
+    }
+    localPath = path.dirname(localPath);
   }
 
   return {
     displayTarget: target,
     localPath
   };
+}
+
+export async function cloneGitRepository(
+  repositoryUrl: string,
+  ref: string | undefined,
+  destination: string
+): Promise<void> {
+  const options = {
+    timeout: 120000,
+    windowsHide: true
+  };
+
+  if (ref && /^[0-9a-f]{40}$/i.test(ref)) {
+    await execFileAsync("git", ["init", "--quiet", destination], options);
+    await execFileAsync("git", ["-C", destination, "remote", "add", "origin", repositoryUrl], options);
+    await execFileAsync("git", ["-C", destination, "fetch", "--depth", "1", "--no-tags", "origin", ref], options);
+    await execFileAsync("git", ["-C", destination, "checkout", "--quiet", "--detach", "FETCH_HEAD"], options);
+    return;
+  }
+
+  const cloneArgs = ["clone", "--depth", "1"];
+  if (ref) {
+    cloneArgs.push("--branch", ref, "--single-branch");
+  }
+  cloneArgs.push(repositoryUrl, destination);
+  await execFileAsync("git", cloneArgs, options);
 }
 
 export function isGitHubUrl(value: string): boolean {
@@ -181,7 +244,7 @@ export async function discoverSkillRoots(rootPath: string, exclude: string[] = [
     if (path.basename(filePath).toLowerCase() === "skill.md") {
       roots.push(path.dirname(filePath));
     }
-  }, { basePath: rootPath, exclude });
+  }, { basePath: rootPath, exclude, followDirectorySymlinks: true });
 
   return [...new Set(roots)].sort();
 }
@@ -199,20 +262,49 @@ export async function readSkillFiles(rootPath: string, options: ReadSkillFilesOp
   const textFiles: TextFile[] = [];
 
   await walk(rootPath, async (absolutePath) => {
-    const metadata = await stat(absolutePath);
     const relativePath = toPosixPath(path.relative(rootPath, absolutePath));
+    let handle: FileHandle | undefined;
+    let metadata;
+    let buffer: Buffer;
 
-    if (metadata.size > MAX_TEXT_FILE_BYTES) {
+    try {
+      const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+      handle = await open(absolutePath, fsConstants.O_RDONLY | noFollow);
+      metadata = await handle.stat();
+
+      if (metadata.size > MAX_TEXT_FILE_BYTES) {
+        files.push({
+          path: relativePath,
+          absolutePath,
+          bytes: metadata.size,
+          isText: false
+        });
+        return;
+      }
+
+      buffer = await readFileHandleBounded(handle, MAX_TEXT_FILE_BYTES);
+    } catch (error) {
       files.push({
         path: relativePath,
         absolutePath,
-        bytes: metadata.size,
+        bytes: metadata?.size ?? 0,
+        isText: false,
+        readError: filesystemErrorCode(error)
+      });
+      return;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+
+    if (buffer.length > MAX_TEXT_FILE_BYTES) {
+      files.push({
+        path: relativePath,
+        absolutePath,
+        bytes: Math.max(metadata.size, buffer.length),
         isText: false
       });
       return;
     }
-
-    const buffer = await readFile(absolutePath);
     const isText = isProbablyText(buffer);
 
     files.push({
@@ -240,16 +332,41 @@ export async function readSkillFiles(rootPath: string, options: ReadSkillFilesOp
   return { files, textFiles };
 }
 
+async function readFileHandleBounded(handle: FileHandle, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  while (totalBytes <= maxBytes) {
+    const remaining = maxBytes + 1 - totalBytes;
+    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, remaining));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+    if (bytesRead === 0) break;
+
+    chunks.push(chunk.subarray(0, bytesRead));
+    totalBytes += bytesRead;
+  }
+
+  return Buffer.concat(chunks, totalBytes);
+}
+
 interface WalkOptions {
   basePath: string;
   exclude: string[];
+  followDirectorySymlinks?: boolean;
 }
 
 async function walk(
   rootPath: string,
   onFile: (filePath: string) => Promise<void>,
-  options: WalkOptions = { basePath: rootPath, exclude: [] }
+  options: WalkOptions = { basePath: rootPath, exclude: [] },
+  visitedDirectories = new Set<string>()
 ): Promise<void> {
+  const directoryIdentity = await realpath(rootPath).catch(() => path.resolve(rootPath));
+  if (visitedDirectories.has(directoryIdentity)) {
+    return;
+  }
+  visitedDirectories.add(directoryIdentity);
+
   const entries = await readdir(rootPath, { withFileTypes: true });
 
   for (const entry of entries) {
@@ -258,30 +375,55 @@ async function walk(
 
     if (entry.isDirectory()) {
       if (!IGNORED_DIRS.has(entry.name) && !isPathExcluded(relativePath, options.exclude, true)) {
-        await walk(absolutePath, onFile, options);
+        await walk(absolutePath, onFile, options, visitedDirectories);
       }
       continue;
     }
 
     if (entry.isFile() && !isPathExcluded(relativePath, options.exclude)) {
       await onFile(absolutePath);
+      continue;
+    }
+
+    if (entry.isSymbolicLink() && options.followDirectorySymlinks) {
+      const linkedMetadata = await stat(absolutePath).catch(() => undefined);
+      if (!linkedMetadata) {
+        continue;
+      }
+
+      if (
+        linkedMetadata.isDirectory() &&
+        !IGNORED_DIRS.has(entry.name) &&
+        !isPathExcluded(relativePath, options.exclude, true)
+      ) {
+        const linkedSkillFile = await stat(path.join(absolutePath, "SKILL.md")).catch(() => undefined);
+        if (!linkedSkillFile?.isFile()) {
+          continue;
+        }
+
+        await walk(
+          absolutePath,
+          onFile,
+          { ...options, followDirectorySymlinks: false },
+          visitedDirectories
+        );
+      } else if (linkedMetadata.isFile() && !isPathExcluded(relativePath, options.exclude)) {
+        await onFile(absolutePath);
+      }
     }
   }
 }
 
-export function commonInstalledSkillDirs(): string[] {
-  const home = os.homedir();
-  const cwd = process.cwd();
+export function commonInstalledSkillDirs(home = os.homedir(), cwd = process.cwd()): string[] {
+  const clientDirectories = [".agents", ".codex", ".claude", ".cursor", ".gemini"];
+  const candidates = [home, cwd].flatMap((basePath) =>
+    clientDirectories.map((clientDirectory) => path.join(basePath, clientDirectory, "skills"))
+  );
 
-  return [
-    path.join(home, ".codex", "skills"),
-    path.join(home, ".claude", "skills"),
-    path.join(cwd, ".codex", "skills"),
-    path.join(cwd, ".claude", "skills")
-  ];
+  return [...new Set(candidates.map((candidate) => path.resolve(candidate)))];
 }
 
-interface GitHubTreeEntry {
+export interface GitHubTreeEntry {
   path: string;
   type: string;
   size?: number;
@@ -304,6 +446,10 @@ async function downloadGitHubSkillFiles(repoRef: GitHubRepoRef, destination: str
     throw new Error("GitHub API response did not include a repository tree.");
   }
 
+  if (treeResponse.truncated) {
+    throw new Error("GitHub API returned an incomplete repository tree; trying a complete archive instead.");
+  }
+
   const scopedEntries = repoRef.subpath
     ? entries.filter((entry) => isWithinRepoPath(entry.path, repoRef.subpath as string))
     : entries;
@@ -323,14 +469,59 @@ async function downloadGitHubSkillFiles(repoRef: GitHubRepoRef, destination: str
       .map((entry) => dirnamePosix(entry.path))
   );
 
-  if (treeResponse.truncated && skillRoots.size === 0) {
-    throw new Error("GitHub API tree response was truncated before any SKILL.md files were found.");
-  }
-
   if (skillRoots.size === 0) {
     return;
   }
 
+  const selected = selectGitHubDownloadEntries(blobEntries, skillRoots);
+
+  const downloadFailures: string[] = [];
+  let downloadedBytes = 0;
+
+  await runWithConcurrency(selected, GITHUB_DOWNLOAD_CONCURRENCY, async (entry) => {
+    const fileUrl = `https://raw.githubusercontent.com/${encodeURIComponent(repoRef.owner)}/${encodeURIComponent(
+      repoRef.repo
+    )}/${encodeURIComponent(ref)}/${encodePosixPath(entry.path)}`;
+    try {
+      const content = await fetchBuffer(
+        fileUrl,
+        GITHUB_FILE_FETCH_TIMEOUT_MS,
+        GITHUB_SPARSE_MAX_SINGLE_FILE_BYTES
+      );
+
+      if (downloadedBytes + content.length > GITHUB_SPARSE_MAX_BYTES) {
+        throw new GitHubResourceLimitError(
+          `GitHub skill files exceed the ${formatByteLimit(GITHUB_SPARSE_MAX_BYTES)} download limit.`
+        );
+      }
+      downloadedBytes += content.length;
+
+      const outputPath = resolveInside(destination, entry.path);
+
+      await mkdir(path.dirname(outputPath), { recursive: true });
+      await writeFile(outputPath, content);
+    } catch (error) {
+      if (error instanceof GitHubResourceLimitError) {
+        throw error;
+      }
+      downloadFailures.push(`${entry.path}: ${formatToolError(error)}`);
+    }
+  });
+
+  if (downloadFailures.length > 0) {
+    throw new Error(
+      [
+        `GitHub API sparse download was incomplete: ${downloadFailures.length} selected file(s) could not be downloaded.`,
+        ...downloadFailures.slice(0, 5)
+      ].join("\n")
+    );
+  }
+}
+
+export function selectGitHubDownloadEntries(
+  blobEntries: GitHubTreeEntry[],
+  skillRoots: Set<string>
+): GitHubTreeEntry[] {
   const candidates = blobEntries
     .map((entry) => ({
       entry,
@@ -347,12 +538,23 @@ async function downloadGitHubSkillFiles(repoRef: GitHubRepoRef, destination: str
     const isSkillFile = basenamePosix(entry.path).toLowerCase() === "skill.md";
     const size = entry.size ?? 0;
 
-    if (
-      !isSkillFile &&
-      (selected.length >= GITHUB_SPARSE_MAX_FILES ||
-        selectedBytes + size > GITHUB_SPARSE_MAX_BYTES ||
-        size > GITHUB_SPARSE_MAX_SINGLE_FILE_BYTES)
-    ) {
+    if (size > GITHUB_SPARSE_MAX_SINGLE_FILE_BYTES) {
+      if (isSkillFile) {
+        throw new GitHubResourceLimitError(
+          `${entry.path} exceeds the ${formatByteLimit(GITHUB_SPARSE_MAX_SINGLE_FILE_BYTES)} per-file limit.`
+        );
+      }
+      continue;
+    }
+
+    if (selected.length >= GITHUB_SPARSE_MAX_FILES || selectedBytes + size > GITHUB_SPARSE_MAX_BYTES) {
+      if (isSkillFile) {
+        throw new GitHubResourceLimitError(
+          `GitHub skill files exceed the ${GITHUB_SPARSE_MAX_FILES}-file or ${formatByteLimit(
+            GITHUB_SPARSE_MAX_BYTES
+          )} download limit.`
+        );
+      }
       continue;
     }
 
@@ -360,40 +562,7 @@ async function downloadGitHubSkillFiles(repoRef: GitHubRepoRef, destination: str
     selectedBytes += size;
   }
 
-  const downloadedSkillFiles = new Set<string>();
-  const skillFileFailures: string[] = [];
-
-  await runWithConcurrency(selected, GITHUB_DOWNLOAD_CONCURRENCY, async (entry) => {
-    const fileUrl = `https://raw.githubusercontent.com/${encodeURIComponent(repoRef.owner)}/${encodeURIComponent(
-      repoRef.repo
-    )}/${encodeURIComponent(ref)}/${encodePosixPath(entry.path)}`;
-    const isSkillFile = basenamePosix(entry.path).toLowerCase() === "skill.md";
-
-    try {
-      const content = await fetchBuffer(fileUrl, GITHUB_FILE_FETCH_TIMEOUT_MS);
-      const outputPath = resolveInside(destination, entry.path);
-
-      await mkdir(path.dirname(outputPath), { recursive: true });
-      await writeFile(outputPath, content);
-
-      if (isSkillFile) {
-        downloadedSkillFiles.add(entry.path);
-      }
-    } catch (error) {
-      if (isSkillFile) {
-        skillFileFailures.push(`${entry.path}: ${formatToolError(error)}`);
-      }
-    }
-  });
-
-  if (downloadedSkillFiles.size === 0) {
-    throw new Error(
-      [
-        "GitHub API found SKILL.md files, but none could be downloaded from raw.githubusercontent.com.",
-        ...skillFileFailures.slice(0, 5)
-      ].join("\n")
-    );
-  }
+  return selected;
 }
 
 async function downloadGitHubTarball(repoRef: GitHubRepoRef, destination: string): Promise<void> {
@@ -401,19 +570,79 @@ async function downloadGitHubTarball(repoRef: GitHubRepoRef, destination: string
   const tarballUrl = `https://codeload.github.com/${encodeURIComponent(repoRef.owner)}/${encodeURIComponent(
     repoRef.repo
   )}/tar.gz/${encodeURIComponent(ref)}`;
-  const archivePath = path.join(os.tmpdir(), `skill-preflight-${randomUUID()}.tar.gz`);
+  const archivePath = path.join(path.dirname(destination), "repository.tar.gz");
 
   try {
-    const archive = await fetchBuffer(tarballUrl, GITHUB_FETCH_TIMEOUT_MS);
+    const archive = await fetchBuffer(tarballUrl, GITHUB_FETCH_TIMEOUT_MS, GITHUB_ARCHIVE_MAX_BYTES);
     await writeFile(archivePath, archive);
-    await tar.x({
-      file: archivePath,
-      cwd: destination,
-      strip: 1
-    });
+    await extractGitHubArchive(archivePath, destination, repoRef.subpath);
   } finally {
     await removeTempPath(archivePath).catch(() => undefined);
   }
+}
+
+export async function extractGitHubArchive(
+  archivePath: string,
+  destination: string,
+  subpath?: string
+): Promise<void> {
+  let extractedFiles = 0;
+  let extractedBytes = 0;
+  const compressedBytes = (await stat(archivePath)).size;
+  const expandedLimit = Math.min(compressedBytes * 100, 2 * GITHUB_ARCHIVE_MAX_BYTES);
+  const extractor = unpackTar(destination, {
+    strip: 1,
+    strict: true,
+    fmode: 0o600,
+    dmode: 0o700,
+    maxDepth: 64,
+    filter: ({ name: relativePath, type, size }) => {
+      // The decoder has already stripped GitHub's top-level directory.
+      if (type !== "file") return false;
+      const parts = relativePath.split("/");
+      if (parts.length > 64 || /[\\:\0]/.test(relativePath) || parts.some((p) => !p || p === "." || p === "..")) {
+        throw new GitHubResourceLimitError("Unsafe or excessively deep GitHub archive path.");
+      }
+      if (subpath && !isWithinRepoPath(relativePath, subpath)) return false;
+      if (hasIgnoredPathSegment(relativePath) || !allowArchiveFile(relativePath, size)) return false;
+      extractedFiles += 1;
+      extractedBytes += size;
+      if (extractedFiles > GITHUB_SPARSE_MAX_FILES || extractedBytes > GITHUB_SPARSE_MAX_BYTES) {
+        throw new GitHubResourceLimitError(
+          `GitHub archive exceeds the ${GITHUB_SPARSE_MAX_FILES}-file or ${formatByteLimit(
+            GITHUB_SPARSE_MAX_BYTES
+          )} extraction limit.`
+        );
+      }
+      return true;
+    }
+  });
+  await pipeline(
+    createReadStream(archivePath),
+    createGunzip(),
+    async function* limitExpansion(source) {
+      // Count skipped files and tar metadata as well as selected files.
+      let expanded = 0;
+      for await (const chunk of source) {
+        expanded += chunk.length;
+        if (expanded > expandedLimit) {
+          throw new GitHubResourceLimitError("GitHub archive exceeds the 100:1 or 128 MiB decompression limit.");
+        }
+        yield chunk;
+      }
+    },
+    extractor
+  );
+}
+
+export function allowArchiveFile(relativePath: string, size: number): boolean {
+  if (size <= GITHUB_SPARSE_MAX_SINGLE_FILE_BYTES) return true;
+  if (basenamePosix(relativePath).toLowerCase() === "skill.md") {
+    throw new GitHubResourceLimitError(
+      `${relativePath} exceeds the ${formatByteLimit(GITHUB_SPARSE_MAX_SINGLE_FILE_BYTES)} per-file limit.`
+    );
+  }
+  return false;
 }
 
 async function fetchJson<T>(url: string, timeoutMs: number): Promise<T> {
@@ -422,10 +651,13 @@ async function fetchJson<T>(url: string, timeoutMs: number): Promise<T> {
       Accept: "application/vnd.github+json",
       "User-Agent": "skill-preflight"
     }
-  }, async (response) => (await response.json()) as T);
+  }, async (response) => {
+    const content = await readLimitedResponseBuffer(response, GITHUB_API_MAX_BYTES, url);
+    return JSON.parse(content.toString("utf8")) as T;
+  });
 }
 
-async function fetchBuffer(url: string, timeoutMs: number): Promise<Buffer> {
+async function fetchBuffer(url: string, timeoutMs: number, maxBytes: number): Promise<Buffer> {
   return fetchWithTimeout(
     url,
     timeoutMs,
@@ -435,8 +667,45 @@ async function fetchBuffer(url: string, timeoutMs: number): Promise<Buffer> {
       },
       redirect: "follow"
     },
-    async (response) => Buffer.from(await response.arrayBuffer())
+    async (response) => readLimitedResponseBuffer(response, maxBytes, url)
   );
+}
+
+export async function readLimitedResponseBuffer(
+  response: Response,
+  maxBytes: number,
+  source = "HTTP response"
+): Promise<Buffer> {
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    throw new GitHubResourceLimitError(`${source} exceeds the ${formatByteLimit(maxBytes)} response limit.`);
+  }
+
+  if (!response.body) {
+    return Buffer.alloc(0);
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        throw new GitHubResourceLimitError(`${source} exceeds the ${formatByteLimit(maxBytes)} response limit.`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks, totalBytes);
 }
 
 async function fetchWithTimeout<T>(
@@ -482,8 +751,13 @@ async function runWithConcurrency<T>(
   worker: (item: T) => Promise<void>
 ): Promise<void> {
   let nextIndex = 0;
+  let firstError: unknown;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (true) {
+      if (firstError) {
+        return;
+      }
+
       const index = nextIndex;
       nextIndex += 1;
 
@@ -491,11 +765,19 @@ async function runWithConcurrency<T>(
         return;
       }
 
-      await worker(items[index]);
+      try {
+        await worker(items[index]);
+      } catch (error) {
+        firstError ??= error;
+        return;
+      }
     }
   });
 
   await Promise.all(workers);
+  if (firstError) {
+    throw firstError;
+  }
 }
 
 function findContainingSkillRoot(filePath: string, skillRoots: Set<string>): string | undefined {
@@ -552,6 +834,10 @@ function encodePosixPath(value: string): string {
   return value.split("/").map(encodeURIComponent).join("/");
 }
 
+function formatByteLimit(bytes: number): string {
+  return `${Math.round(bytes / (1024 * 1024))} MiB`;
+}
+
 function isWithinRepoPath(candidate: string, requestedPath: string): boolean {
   return candidate === requestedPath || candidate.startsWith(`${requestedPath}/`);
 }
@@ -600,6 +886,13 @@ async function removeTempPath(targetPath: string): Promise<void> {
     maxRetries: 5,
     retryDelay: 200
   });
+}
+
+function filesystemErrorCode(error: unknown): string {
+  if (error && typeof error === "object" && "code" in error && typeof error.code === "string") {
+    return error.code;
+  }
+  return "UNKNOWN";
 }
 
 function getProxyDispatcher(): Promise<ProxyAgent | undefined> {

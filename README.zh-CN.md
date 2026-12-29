@@ -74,6 +74,8 @@ npx skill-preflight scan https://github.com/user/skills/blob/main/skills/my-skil
 npx skill-preflight scan --installed
 ```
 
+安装目录发现会同时检查用户级和工作区级的共享 Agent Skills 目录，以及 Codex、Claude Code、Cursor、Gemini CLI 目录：`.agents/skills`、`.codex/skills`、`.claude/skills`、`.cursor/skills`、`.gemini/skills`。Windows、macOS 和 Linux 上通过链接方式安装的 Skill 也可以被识别。
+
 如果仓库包含大量 Skill，可以只查看总览和分数最低的 20 项：
 
 ```bash
@@ -109,6 +111,8 @@ npx skills add agent-contracts/skill-preflight --skill skill-preflight
 配套 Skill 会先扫描、单独强调严重发现，并在真正安装前要求确认。源码位于 [`skills/skill-preflight`](skills/skill-preflight/SKILL.md)。
 
 ## 评分模型
+
+兼容性说明：`--installed` 不能与指定路径或 URL 同时使用，避免目标被悄悄忽略。配套 `package.json` 和 MCP JSON 即使带有 UTF-8 BOM，也会进行结构化风险检查，并保留原始证据。
 
 SkillPreflight 使用 100 分评分模型：
 
@@ -153,6 +157,7 @@ skill-preflight rules
 --out <file>            将报告写入文件。
 --fail-below <score>    如果任意 Skill 分数低于该阈值，则以退出码 1 结束。
 --fail-on <severity>    如果发现达到指定严重级别则失败，可用 info、low、medium、high、critical。
+--max-tokens <count>    如果任意 Skill 的估算激活 Token 数超过预算，则以退出码 1 结束。
 --config <file>         显式加载 JSON 策略文件。
 --exclude <glob>        排除相对于扫描目标的路径，可重复使用。
 --ignore-rule <id>      抑制规则 ID 或通配模式，可重复使用。
@@ -163,6 +168,22 @@ skill-preflight rules
 
 精简摘要支持 text、JSON、Markdown 和 HTML；用于代码扫描的 SARIF 始终保留全部发现。
 
+`--out` 会自动创建报告和 badge JSON 所需的上级目录，支持包含空格的路径。评分或严重级别门禁返回失败退出码之前，报告仍会保存，便于排查。
+
+现在也可以直接传入本地 `SKILL.md` 路径，会扫描其所在目录，包含配套文件与嵌套 Skill，而不只是这一个文件：
+
+```bash
+npx skill-preflight scan ./my-skill/SKILL.md
+```
+
+独立设置每个 Skill 的指令预算：
+
+```bash
+npx skill-preflight scan ./my-skill --max-tokens 2000 --format json --out reports/scan.json
+```
+
+预算为可选的正整数，等于预算时通过；摘要模式也会检查所有 Skill，忽略评分规则不会关闭预算门槛。超过预算时，先保存报告再返回退出码 1。估算范围是 `SKILL.md` 激活指令，不包括运行时 Token 消耗、引用文件加载或 API 账单。
+
 ## 策略和 CI 门禁
 
 策略文件适合排除生成文件、测试夹具以及已经人工确认的误报：
@@ -172,7 +193,8 @@ skill-preflight rules
   "exclude": ["fixtures/**", "vendor/**"],
   "ignoreRules": ["compatibility.os-specific-command"],
   "failBelow": 70,
-  "failOn": "high"
+  "failOn": "high",
+  "maxTokens": 2000
 }
 ```
 
@@ -181,6 +203,8 @@ skill-preflight scan . --config skill-preflight.json
 ```
 
 SkillPreflight 不会自动加载被扫描仓库中的配置，必须由用户显式指定，防止不可信的远程 Skill 自行隐藏风险。被抑制的发现不会扣分或触发门禁，但会保留在 JSON 报告中并计入“已抑制发现”数量。
+
+命令行 `--max-tokens` 优先于配置 `maxTokens`。支持带或不带 BOM 的 UTF-8 JSON 配置；`failBelow` 和 `maxTokens` 必须填写 JSON 数字，不能使用字符串、布尔值或 null。
 
 完整配置说明请参考 `docs/policy.md`。
 
@@ -243,7 +267,13 @@ skill-preflight scan . --format sarif --out skill-preflight.sarif
 
 ## 安全原则
 
-SkillPreflight 不会执行被扫描 Skill 里的脚本。超大文件只统计体积，不会整块载入文本分析。
+SkillPreflight 不会执行被扫描 Skill 里的脚本。超大文件只统计体积，不会整块载入文本分析。远程 GitHub 响应和归档解压设有文件数量与字节上限；仓库超过上限时，请改用更精确的 Skill 目录链接或可信的本地检出目录。
+
+通过归档回退时只提取普通文件。解压总量（包括跳过的内容）超过 128 MiB 或压缩体积的 100 倍时会停止。指定子目录可以减少提取的文件，但仍可能需要下载同一份归档。
+
+`SKILL.md` 入口必须是可读取且不超过 1 MiB 的文本。入口无法分析时，扫描会明确失败，不生成评分、Token 估算或徽章，不能把“未分析”视为“零 Token 通过”。无法读取的配套文件仍会作为扫描不完整的发现保留。
+
+GitHub 稀疏下载中，只要任意一个被选中的文件下载失败，就会尝试归档下载，而不会悄悄对缺失文件的内容打分。后续恢复也失败时，会明确返回错误，不输出部分扫描的评分。
 
 它只读取文件并进行静态分析，重点识别潜在风险，例如：
 

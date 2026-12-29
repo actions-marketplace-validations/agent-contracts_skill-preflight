@@ -38,6 +38,12 @@ Run without installing:
 npx skill-preflight scan ./my-skill
 ```
 
+You can also pass a local `SKILL.md` file. Its containing directory (including supporting files and nested skills) is scanned, just like a directory target:
+
+```bash
+npx skill-preflight scan ./my-skill/SKILL.md
+```
+
 Scan a GitHub repository before installing it:
 
 ```bash
@@ -58,6 +64,10 @@ Scan common local skill directories:
 ```bash
 npx skill-preflight scan --installed
 ```
+
+Installed discovery covers user and workspace roots for the shared Agent Skills convention plus Codex, Claude Code, Cursor, and Gemini CLI: `.agents/skills`, `.codex/skills`, `.claude/skills`, `.cursor/skills`, and `.gemini/skills`. Linked skill directories are supported on Windows, macOS, and Linux.
+
+Use `--installed` without a target; combining it with a path or URL is rejected rather than silently ignoring the target. Structured checks support UTF-8 BOM-prefixed `package.json` and MCP JSON files without removing their original source evidence.
 
 For repositories containing many skills, show a compact list of the 20 lowest-scoring skills:
 
@@ -119,6 +129,7 @@ Options:
 --out <file>            Write report to a file.
 --fail-below <score>    Exit with code 1 if any scanned skill is below this score.
 --fail-on <severity>    Exit for findings at or above info, low, medium, high, or critical.
+--max-tokens <count>    Exit if any skill exceeds this estimated activation token budget.
 --config <file>         Load an explicit JSON policy file.
 --exclude <glob>        Exclude a target-relative path glob. Repeat as needed.
 --ignore-rule <id>      Suppress a rule ID or wildcard pattern. Repeat as needed.
@@ -129,6 +140,16 @@ Options:
 
 Summary mode supports text, JSON, Markdown, and HTML output. SARIF always contains the full set of findings for code scanning.
 
+`--out` automatically creates missing parent directories for reports and badge JSON, including paths with spaces. Reports are saved before score or severity gates return a failing exit code.
+
+Set a per-skill instruction budget independently of the score:
+
+```bash
+npx skill-preflight scan ./my-skill --max-tokens 2000 --format json --out reports/scan.json
+```
+
+`--max-tokens` is an optional positive integer limit. The gate checks every scanned skill, even with `--summary --top`, and cannot be bypassed by `--ignore-rule`. Exactly matching the budget passes. Reports are saved before a budget failure returns exit code 1. The estimate covers `SKILL.md` activation instructions, not runtime token usage, referenced-file loading, or API billing.
+
 ## Policy and CI Gates
 
 Use an explicit JSON policy to keep generated files and reviewed false positives out of a scan:
@@ -138,7 +159,8 @@ Use an explicit JSON policy to keep generated files and reviewed false positives
   "exclude": ["fixtures/**", "vendor/**"],
   "ignoreRules": ["compatibility.os-specific-command"],
   "failBelow": 70,
-  "failOn": "high"
+  "failOn": "high",
+  "maxTokens": 2000
 }
 ```
 
@@ -147,6 +169,8 @@ skill-preflight scan . --config skill-preflight.json
 ```
 
 Config files are never loaded from a scanned repository automatically. This prevents an untrusted remote skill from suppressing its own findings. CLI exclusions and ignored rules are merged with the config; CLI score and severity gates take precedence.
+
+CLI `--max-tokens` overrides policy `maxTokens`. UTF-8 policy files with or without a BOM are supported. Policy `failBelow` and `maxTokens` must be JSON numbers, not strings, booleans, or null.
 
 Suppressed findings remain counted in the report so policy decisions are visible. See `docs/policy.md` for glob behavior and CI examples.
 
@@ -209,7 +233,13 @@ Read the [reproducible benchmark report](benchmarks/2026-09-public-skills/README
 
 ## Safety Principle
 
-SkillPreflight does not execute scripts inside scanned skills. It only reads files and performs static analysis. Oversized files are measured without being loaded into text analysis.
+SkillPreflight does not execute scripts inside scanned skills. It only reads files and performs static analysis. Oversized files are measured without being loaded into text analysis. Remote GitHub responses and archive extraction are bounded by file-count and byte limits; scan a narrower skill directory URL or a trusted local checkout when a repository exceeds them.
+
+The `SKILL.md` entrypoint must be available as readable text within the 1 MiB limit. If it cannot be analyzed, the scan fails without generating a score, token estimate, or badge; missing analysis is not a zero-token pass. Unreadable supporting files remain visible as partial-scan findings.
+
+If any file selected for a GitHub sparse download fails, SkillPreflight retries through an archive instead of silently scoring the incomplete download. If recovery also fails, it reports an error rather than returning a partial score.
+
+The archive fallback only extracts regular files. It stops if the full decompressed stream (including skipped content) exceeds 128 MiB or 100 times the compressed size. A narrower URL limits selected files but may still require downloading the same archive.
 
 ## Example Output
 
